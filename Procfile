@@ -1,1 +1,1 @@
-web: fastapi run --port $PORT
+web: fastapi run --port $PORT --workers 1

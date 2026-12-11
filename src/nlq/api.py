@@ -1,6 +1,10 @@
 import asyncio
+import ctypes
+import gc
+import sys
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -49,6 +53,43 @@ POLL_S = 0.1
 # Evita uma linha NDJSON por token do modelo.
 TAMANHO_LOTE_TOKEN = 24
 
+# Estado local: executar com um único processo Uvicorn.
+MAX_CONSULTAS_ATIVAS = max(1, int(os.getenv("NLQ_MAX_CONSULTAS_ATIVAS", "1")))
+TIMEOUT_STREAM_S = max(1, int(os.getenv("NLQ_TIMEOUT_STREAM_S", "180")))
+
+
+def log_memoria(etapa: str) -> None:
+    """RSS e swap do processo no Linux, sem dependências adicionais."""
+    try:
+        campos = {}
+        with open("/proc/self/status", encoding="utf-8") as arquivo:
+            for linha in arquivo:
+                nome, _, valor = linha.partition(":")
+                if nome in ("VmRSS", "VmSwap", "VmHWM"):
+                    campos[nome] = int(valor.split()[0]) / 1024
+        print(f"[MEMORY] pid={os.getpid()} etapa={etapa} " +
+              " ".join(f"{k}={v:.2f}MiB" for k, v in campos.items()), flush=True)
+    except (OSError, ValueError, IndexError):
+        pass  # /proc não está disponível em todas as plataformas.
+
+
+def liberar_memoria() -> None:
+    """Coleta ciclos Python e tenta devolver páginas livres da glibc."""
+    coletados = gc.collect()
+    log_memoria("depois_gc")
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            trim = libc.malloc_trim
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+            resultado = trim(0)
+            print(f"[GC] objetos={coletados} malloc_trim={resultado}", flush=True)
+        except (OSError, AttributeError):
+            logger.warning("malloc_trim indisponível")
+    log_memoria("depois_trim")
+
+
 MENSAGEM_ERRO = "Não foi possível concluir a consulta."
 
 
@@ -81,7 +122,9 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+log_memoria("antes_agente")
 agent, checkpointer = create_nlq_agent()
+log_memoria("depois_agente")
 
 
 @app.middleware("http")
@@ -106,7 +149,10 @@ async def preparar_resposta_http(request: Request, call_next):
 
 # Pré-carrega schema e registros em segundo plano para que a primeira
 # consulta não pague a leitura fria das planilhas.
-aquecer_em_segundo_plano()
+if os.getenv("NLQ_WARMUP", "0") == "1":
+    aquecer_em_segundo_plano()
+else:
+    print("[WARMUP] desativado", flush=True)
 
 # Conversas com uma consulta em andamento.
 #
@@ -412,9 +458,12 @@ def _executar_agente(
     """
 
     scope = conversation_scope(thread_id)
-    scope.__enter__()
+    scope_aberto = False
 
     try:
+        log_memoria("antes_consulta")
+        scope.__enter__()
+        scope_aberto = True
 
         ultimo_estado = None
         buffer_tokens: list[str] = []
@@ -539,14 +588,18 @@ def _executar_agente(
             )
         )
     finally:
-        scope.__exit__(None, None, None)
-        with _consultas_lock:
-            execution = _execucoes_ativas.get(thread_id)
-            if execution is not None and execution.concluido is concluido:
-                _execucoes_ativas.pop(thread_id, None)
-                _consultas_ativas.discard(thread_id)
-        if concluido is not None:
-            concluido.set()
+        try:
+            if scope_aberto:
+                scope.__exit__(None, None, None)
+        finally:
+            log_memoria("depois_consulta")
+            with _consultas_lock:
+                execution = _execucoes_ativas.get(thread_id)
+                if execution is not None and execution.concluido is concluido:
+                    _execucoes_ativas.pop(thread_id, None)
+                    _consultas_ativas.discard(thread_id)
+                if concluido is not None:
+                    concluido.set()
 
 
 @app.post("/api/chat")
@@ -605,15 +658,19 @@ async def chat(
         concluido = threading.Event()
         execution = _ExecucaoAtiva(cancelado, control, concluido)
 
+        erro = None
         with _consultas_lock:
             if thread_id in _execucoes_ativas:
-                yield _linha({
-                    "type": "error",
-                    "message": "Já há uma consulta nesta conversa.",
-                })
-                return
-            _consultas_ativas.add(thread_id)
-            _execucoes_ativas[thread_id] = execution
+                erro = "Já há uma consulta nesta conversa."
+            elif len(_consultas_ativas) >= MAX_CONSULTAS_ATIVAS:
+                erro = "Servidor ocupado. Tente novamente."
+            else:
+                _consultas_ativas.add(thread_id)
+                _execucoes_ativas[thread_id] = execution
+
+        if erro:
+            yield _linha({"type": "error", "message": erro})
+            return
 
         def publicar(item) -> None:
             """
@@ -636,6 +693,8 @@ async def chat(
 
         ultimo_status = "processando"
         ultimo_ping = time.monotonic()
+        inicio = ultimo_ping
+        thread_iniciada = False
 
         try:
 
@@ -668,8 +727,14 @@ async def chat(
                 ),
                 daemon=True,
             ).start()
+            thread_iniciada = True
 
             while True:
+                if time.monotonic() - inicio >= TIMEOUT_STREAM_S:
+                    cancelado.set()
+                    control.request_drain("stream_timeout")
+                    yield _linha({"type": "error", "message": "Tempo limite da consulta excedido."})
+                    return
 
                 #
                 # Cliente desconectou: para de enviar e
@@ -690,7 +755,11 @@ async def chat(
 
                 except queue.Empty:
 
-                    if cancelado.is_set() and concluido.is_set():
+                    if concluido.is_set():
+                        if not fila.empty():
+                            continue
+                        if not cancelado.is_set():
+                            yield _linha({"type": "error", "message": MENSAGEM_ERRO})
                         return
 
                     #
@@ -910,10 +979,18 @@ async def chat(
             # que ele não inicie novas etapas.
             #
             cancelado.set()
-
-            control.request_drain(
-                "client_disconnect"
-            )
+            try:
+                if not concluido.is_set():
+                    control.request_drain("client_disconnect")
+            finally:
+                # Se o cliente saiu antes de iniciar a thread, ninguém
+                # mais poderá liberar a vaga reservada.
+                if not thread_iniciada:
+                    with _consultas_lock:
+                        if _execucoes_ativas.get(thread_id) is execution:
+                            _execucoes_ativas.pop(thread_id, None)
+                            _consultas_ativas.discard(thread_id)
+                        concluido.set()
 
             #
             # Libera eventos pendentes da fila abandonada.
@@ -959,8 +1036,15 @@ def clear_chat(
             },
         )
 
-    checkpointer.delete_thread(thread_id)
-    delete_all(thread_id)
+    with _consultas_lock:
+        if thread_id in _consultas_ativas:
+            raise HTTPException(status_code=409, detail="Nova consulta em andamento.")
+        log_memoria("antes_limpeza_conversa")
+        checkpointer.delete_thread(thread_id)
+        delete_all(thread_id)
+        log_memoria("antes_gc_conversa")
+        liberar_memoria()
+        log_memoria("depois_limpeza_conversa")
 
     return {
         "status": "ok",
@@ -988,7 +1072,7 @@ def upload_attachment(
                     status_code=409,
                     detail="Aguarde a consulta terminar antes de anexar outro arquivo.",
                 )
-        attachment = add_attachment(normalized, file.filename or "", file.file)
+            attachment = add_attachment(normalized, file.filename or "", file.file)
         return {"status": "ok", "anexo": attachment}
     except ValueError as exc:
         status = 413 if "excede o limite" in str(exc) else 400
@@ -1009,43 +1093,35 @@ def remove_attachment(attachment_id: str, thread_id: str):
             status_code=409,
             detail="Não foi possível interromper a consulta em andamento.",
         )
-    if not delete_attachment(thread_id, attachment_id):
-        raise HTTPException(status_code=404, detail="Anexo não encontrado")
+    with _consultas_lock:
+        if thread_id in _consultas_ativas:
+            raise HTTPException(status_code=409, detail="Nova consulta em andamento.")
+        if not delete_attachment(thread_id, attachment_id):
+            raise HTTPException(status_code=404, detail="Anexo não encontrado")
     return {"status": "ok"}
 
 
 @app.delete("/api/limpar-cache")
 def clear_cache():
-
+    # Não permite registrar nova consulta enquanto os caches são limpos.
     with _consultas_lock:
-        ativas = len(_consultas_ativas)
+        if _consultas_ativas:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "erro",
+                    "message": "Há consulta em andamento; aguarde antes de limpar os caches.",
+                },
+            )
+        log_memoria("antes_limpeza_cache")
+        dataframes = limpar_cache_dataframes()
+        limpar_cache_loader()
+        semantica = limpar_indices(disco=True)
+        log_memoria("antes_gc_cache")
+        liberar_memoria()
+        log_memoria("depois_limpeza_cache")
 
-    #
-    # Não apaga os caches enquanto há consulta em andamento: o agente
-    # pode estar lendo um índice semântico ou um DataFrame no momento.
-    #
-    if ativas:
-
-        return JSONResponse(
-            status_code=409,
-            content={
-                "status": "erro",
-                "message": (
-                    "Há consulta em andamento; "
-                    "aguarde antes de limpar os caches."
-                ),
-            },
-        )
-
-    dataframes = limpar_cache_dataframes()
-    limpar_cache_loader()
-    semantica = limpar_indices(disco=True)
-
-    return {
-        "status": "ok",
-        "dataframes_ram": dataframes,
-        **semantica,
-    }
+    return {"status": "ok", "dataframes_ram": dataframes, **semantica}
 
 
 app.mount(
