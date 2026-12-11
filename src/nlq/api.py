@@ -1,4 +1,7 @@
 import asyncio
+import ctypes
+import gc
+import sys
 import json
 import logging
 import os
@@ -68,6 +71,23 @@ def log_memoria(etapa: str) -> None:
               " ".join(f"{k}={v:.2f}MiB" for k, v in campos.items()), flush=True)
     except (OSError, ValueError, IndexError):
         pass  # /proc não está disponível em todas as plataformas.
+
+
+def liberar_memoria() -> None:
+    """Coleta ciclos Python e tenta devolver páginas livres da glibc."""
+    coletados = gc.collect()
+    log_memoria("depois_gc")
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            trim = libc.malloc_trim
+            trim.argtypes = [ctypes.c_size_t]
+            trim.restype = ctypes.c_int
+            resultado = trim(0)
+            print(f"[GC] objetos={coletados} malloc_trim={resultado}", flush=True)
+        except (OSError, AttributeError):
+            logger.warning("malloc_trim indisponível")
+    log_memoria("depois_trim")
 
 
 MENSAGEM_ERRO = "Não foi possível concluir a consulta."
@@ -1022,6 +1042,8 @@ def clear_chat(
         log_memoria("antes_limpeza_conversa")
         checkpointer.delete_thread(thread_id)
         delete_all(thread_id)
+        log_memoria("antes_gc_conversa")
+        liberar_memoria()
         log_memoria("depois_limpeza_conversa")
 
     return {
@@ -1095,6 +1117,8 @@ def clear_cache():
         dataframes = limpar_cache_dataframes()
         limpar_cache_loader()
         semantica = limpar_indices(disco=True)
+        log_memoria("antes_gc_cache")
+        liberar_memoria()
         log_memoria("depois_limpeza_cache")
 
     return {"status": "ok", "dataframes_ram": dataframes, **semantica}
